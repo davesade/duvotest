@@ -1,0 +1,4 @@
+type: browser
+image: chromedp/headless-shell:latest
+container_port: 9222
+healthcheck_url: http://127.0.0.1:{port}/json/version

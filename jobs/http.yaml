@@ -1,0 +1,4 @@
+type: http
+image: httpd:2.4-alpine
+container_port: 80
+healthcheck_url: http://127.0.0.1:{port}/

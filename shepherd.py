@@ -12,20 +12,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, request
 
+from kafka import KafkaConsumer
 import yaml
 
 from job_event import JobEvent
 
 
 LOG_PATH = Path("shepherd.log")
+EVENT_LOG_PATH = Path(os.getenv("SHEPHERD_EVENT_LOG_PATH", "shepherd_events.jsonl"))
 JOBS_DIRECTORY = Path(os.getenv("JOBS_DIRECTORY", "jobs"))
 STATE_LOCK = threading.Lock()
+EVENT_LOG_LOCK = threading.Lock()
 RUNNING_CONTAINERS: dict[str, "ContainerRecord"] = {}
 HISTORY_CONTAINERS: list["ContainerRecord"] = []
 MONITOR_INTERVAL_SECONDS = int(os.getenv("SHEPHERD_MONITOR_INTERVAL_SECONDS", "5"))
 SHEPHERD_HOST = os.getenv("SHEPHERD_HOST", "127.0.0.1")
 SHEPHERD_PORT = int(os.getenv("SHEPHERD_PORT", "8001"))
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "jobs")
+KAFKA_GROUP_ID = os.getenv("KAFKA_GROUP_ID", "shepherd-workers")
 JOB_DEFINITIONS: dict[str, "JobTypeDefinition"] = {}
+SHUTDOWN_EVENT = threading.Event()
 
 
 logger = logging.getLogger("shepherd")
@@ -74,6 +81,7 @@ class ContainerRecord:
             "containerName": self.docker_container_name,
             "image": self.docker_image,
             "port": self.exposed_port,
+            "startedAtEpoch": self.started_at,
             "lastCheckedAt": self.last_checked_at,
             "lastAliveAt": self.last_alive_at,
             "endedAt": self.ended_at,
@@ -83,6 +91,10 @@ class ContainerRecord:
 
 
 class DockerRuntimeError(RuntimeError):
+    pass
+
+
+class ShepherdProcessingError(RuntimeError):
     pass
 
 
@@ -96,6 +108,18 @@ class JobTypeDefinition:
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def append_event(event_type: str, record: ContainerRecord, **metadata: object) -> None:
+    event = {
+        "timestamp": utc_now_iso(),
+        "eventType": event_type,
+        "record": record.to_dict(),
+        "metadata": metadata,
+    }
+    with EVENT_LOG_LOCK:
+        with EVENT_LOG_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event) + "\n")
 
 
 def run_docker_command(args: list[str]) -> str:
@@ -165,6 +189,7 @@ def remember_failed_job(job: JobEvent, reason: str, error_message: str) -> Conta
     record = build_failed_record(job, reason, error_message)
     with STATE_LOCK:
         HISTORY_CONTAINERS.insert(0, record)
+    append_event("job_failed", record)
     logger.warning(
         "Rejected job %s type=%s port=%s reason=%s error=%s",
         job.jobId,
@@ -174,6 +199,18 @@ def remember_failed_job(job: JobEvent, reason: str, error_message: str) -> Conta
         error_message,
     )
     return record
+
+
+def build_kafka_consumer() -> KafkaConsumer:
+    return KafkaConsumer(
+        KAFKA_TOPIC,
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        group_id=KAFKA_GROUP_ID,
+        auto_offset_reset="earliest",
+        enable_auto_commit=False,
+        value_deserializer=lambda raw: json.loads(raw.decode("utf-8")),
+        consumer_timeout_ms=1000,
+    )
 
 
 def create_container(job: JobEvent) -> ContainerRecord:
@@ -200,6 +237,22 @@ def create_container(job: JobEvent) -> ContainerRecord:
         container_name,
         host_port,
     )
+    append_event("job_started", record)
+    return record
+
+
+def process_job(job: JobEvent) -> ContainerRecord:
+    logger.info("Received job %s type=%s from queue", job.jobId, job.type)
+    try:
+        record = create_container(job)
+    except DockerRuntimeError as exc:
+        return remember_failed_job(job, "job-rejected", str(exc))
+
+    replace_existing_record(job.jobId)
+
+    with STATE_LOCK:
+        RUNNING_CONTAINERS[job.jobId] = record
+
     return record
 
 
@@ -232,6 +285,7 @@ def stop_container(record: ContainerRecord, reason: str) -> None:
         record.exposed_port,
         reason,
     )
+    append_event("job_stopped", record)
 
 
 def check_alive(record: ContainerRecord) -> bool:
@@ -280,6 +334,7 @@ def monitor_loop() -> None:
                 record.status,
                 record.remaining_ttl_seconds(),
             )
+            append_event("job_healthcheck", record, alive=alive)
 
 
 def retire_record(job_id: str, reason: str) -> None:
@@ -293,6 +348,28 @@ def retire_record(job_id: str, reason: str) -> None:
 
     with STATE_LOCK:
         HISTORY_CONTAINERS.insert(0, record)
+
+
+def kill_running_job(job_id: str) -> ContainerRecord | None:
+    with STATE_LOCK:
+        record = RUNNING_CONTAINERS.pop(job_id, None)
+
+    if record is None:
+        return None
+
+    stop_container(record, "manual-kill")
+
+    with STATE_LOCK:
+        HISTORY_CONTAINERS.insert(0, record)
+
+    logger.info(
+        "Killed job %s type=%s container=%s random_port=%s",
+        record.job_id,
+        record.job_type,
+        record.docker_container_name,
+        record.exposed_port,
+    )
+    return record
 
 
 def replace_existing_record(job_id: str) -> None:
@@ -310,6 +387,29 @@ def replace_existing_record(job_id: str) -> None:
 
 class ShepherdHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
+        if self.path.startswith("/api/jobs/") and self.path.endswith("/kill"):
+            job_id = self.path.removeprefix("/api/jobs/").removesuffix("/kill").strip("/")
+            if not job_id:
+                self.send_error(HTTPStatus.BAD_REQUEST, "Missing job id")
+                return
+
+            record = kill_running_job(job_id)
+            if record is None:
+                self.send_error(HTTPStatus.NOT_FOUND, "Job not found or already stopped")
+                return
+
+            self.respond(
+                {
+                    "accepted": True,
+                    "jobId": record.job_id,
+                    "type": record.job_type,
+                    "status": record.status,
+                    "reason": record.shutdown_reason,
+                    "port": record.exposed_port,
+                }
+            )
+            return
+
         if self.path != "/jobs":
             self.send_error(HTTPStatus.NOT_FOUND, "Route not found")
             return
@@ -324,35 +424,18 @@ class ShepherdHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.BAD_REQUEST, "Invalid job payload")
             return
 
-        try:
-            record = create_container(job)
-        except DockerRuntimeError as exc:
-            failed_record = remember_failed_job(job, "job-rejected", str(exc))
-            self.respond(
-                {
-                    "accepted": False,
-                    "jobId": job.jobId,
-                    "type": job.type,
-                    "status": failed_record.status,
-                    "reason": failed_record.shutdown_reason,
-                    "error": failed_record.error_message,
-                }
-            )
-            return
-
-        replace_existing_record(job.jobId)
-
-        with STATE_LOCK:
-            RUNNING_CONTAINERS[job.jobId] = record
+        record = process_job(job)
 
         self.respond(
             {
-                "accepted": True,
+                "accepted": record.status != "failed",
                 "jobId": job.jobId,
                 "type": job.type,
                 "containerName": record.docker_container_name,
                 "port": record.exposed_port,
                 "status": record.status,
+                "reason": record.shutdown_reason,
+                "error": record.error_message,
             }
         )
 
@@ -412,6 +495,7 @@ def render_table(rows: list[dict], empty_label: str) -> str:
             f"<td>{escape(str(row['containerName']))}</td>"
             f"<td>{escape(str(row['shutdownReason'] or '-'))}</td>"
             f"<td>{escape(str(row['errorMessage'] or '-'))}</td>"
+            f"<td>{escape(str(row.get('actionLabel', '-')))}</td>"
             "</tr>"
         )
 
@@ -419,7 +503,7 @@ def render_table(rows: list[dict], empty_label: str) -> str:
         "<table>"
         "<thead><tr>"
         "<th>Job ID</th><th>Type</th><th>Status</th><th>Port</th>"
-        "<th>Remaining TTL</th><th>Created At</th><th>Container</th><th>Shutdown Reason</th><th>Error</th>"
+        "<th>Remaining TTL</th><th>Created At</th><th>Container</th><th>Shutdown Reason</th><th>Error</th><th>Action</th>"
         "</tr></thead>"
         f"<tbody>{''.join(row_html)}</tbody>"
         "</table>"
@@ -486,6 +570,19 @@ def render_dashboard() -> str:
       color: #6e6255;
       font-size: 14px;
     }}
+    button.kill {{
+      border: 0;
+      border-radius: 999px;
+      padding: 8px 12px;
+      font: inherit;
+      background: #9b3d12;
+      color: #fffaf2;
+      cursor: pointer;
+    }}
+    button.kill:disabled {{
+      opacity: 0.5;
+      cursor: wait;
+    }}
   </style>
 </head>
 <body>
@@ -503,10 +600,43 @@ def render_dashboard() -> str:
     </section>
   </main>
   <script>
+    async function killJob(jobId) {{
+      const button = document.querySelector(`[data-kill-job="${{jobId}}"]`);
+      if (button) {{
+        button.disabled = true;
+      }}
+
+      try {{
+        const response = await fetch(`/api/jobs/${{encodeURIComponent(jobId)}}/kill`, {{
+          method: 'POST'
+        }});
+
+        if (!response.ok) {{
+          const message = await response.text();
+          throw new Error(message || 'Kill request failed');
+        }}
+
+        await refresh();
+      }} catch (error) {{
+        alert(`Failed to kill job ${{jobId}}: ${{error.message}}`);
+      }} finally {{
+        if (button) {{
+          button.disabled = false;
+        }}
+      }}
+    }}
+
     function renderTable(rows, emptyLabel) {{
       if (!rows.length) {{
         return `<p>${{emptyLabel}}</p>`;
       }}
+
+      const actionCell = (row) => {{
+        if (row.status === 'running' || row.status === 'unhealthy') {{
+          return `<button class="kill" data-kill-job="${{row.jobId}}" onclick="killJob('${{row.jobId}}')">Kill</button>`;
+        }}
+        return '-';
+      }};
 
       const body = rows.map((row) => `
         <tr>
@@ -519,6 +649,7 @@ def render_dashboard() -> str:
           <td>${{row.containerName}}</td>
           <td>${{row.shutdownReason ?? '-'}}</td>
           <td>${{row.errorMessage ?? '-'}}</td>
+          <td>${{actionCell(row)}}</td>
         </tr>
       `).join('');
 
@@ -535,6 +666,7 @@ def render_dashboard() -> str:
               <th>Container</th>
               <th>Shutdown Reason</th>
               <th>Error</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody>${{body}}</tbody>
@@ -564,10 +696,55 @@ def shutdown_all_running(reason: str) -> None:
         retire_record(job_id, reason)
 
 
+def kafka_consume_loop() -> None:
+    consumer = build_kafka_consumer()
+    logger.info(
+        "Kafka consumer listening on topic=%s bootstrap_servers=%s group_id=%s",
+        KAFKA_TOPIC,
+        KAFKA_BOOTSTRAP_SERVERS,
+        KAFKA_GROUP_ID,
+    )
+    try:
+        while not SHUTDOWN_EVENT.is_set():
+            for message in consumer:
+                if SHUTDOWN_EVENT.is_set():
+                    break
+
+                try:
+                    job = JobEvent(**message.value)
+                except TypeError as exc:
+                    logger.warning(
+                        "Skipping invalid Kafka message topic=%s partition=%s offset=%s error=%s payload=%s",
+                        message.topic,
+                        message.partition,
+                        message.offset,
+                        exc,
+                        message.value,
+                    )
+                    consumer.commit()
+                    continue
+
+                record = process_job(job)
+                logger.info(
+                    "Consumed Kafka job topic=%s partition=%s offset=%s job_id=%s type=%s status=%s",
+                    message.topic,
+                    message.partition,
+                    message.offset,
+                    job.jobId,
+                    job.type,
+                    record.status,
+                )
+                consumer.commit()
+    finally:
+        consumer.close()
+
+
 def main() -> None:
     global JOB_DEFINITIONS
     JOB_DEFINITIONS = load_job_definitions()
     logger.info("Loaded job definitions: %s", ", ".join(sorted(JOB_DEFINITIONS)))
+    kafka_thread = threading.Thread(target=kafka_consume_loop, name="shepherd-kafka", daemon=True)
+    kafka_thread.start()
     monitor_thread = threading.Thread(target=monitor_loop, name="shepherd-monitor", daemon=True)
     monitor_thread.start()
 
@@ -578,6 +755,7 @@ def main() -> None:
     except KeyboardInterrupt:
         logger.info("Shepherd shutting down.")
     finally:
+        SHUTDOWN_EVENT.set()
         shutdown_all_running("shepherd-shutdown")
         server.server_close()
 

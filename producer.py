@@ -4,8 +4,8 @@ import os
 import random
 import uuid
 from pathlib import Path
-from urllib import request
 
+from kafka import KafkaProducer
 import yaml
 
 from job_event import JobEvent
@@ -15,10 +15,11 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s [producer] %(message)s",
 )
 
-DEFAULT_PRODUCER_ENDPOINT = os.getenv("PRODUCER_ENDPOINT", "http://127.0.0.1:8000/jobs")
 DEFAULT_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "300"))
 DEFAULT_EVENT_COUNT = int(os.getenv("JOB_EVENT_COUNT", "2"))
 JOBS_DIRECTORY = Path(os.getenv("JOBS_DIRECTORY", "jobs"))
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:9092")
+KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "jobs")
 
 
 def generate_job_id() -> str:
@@ -53,24 +54,34 @@ def build_sample_events() -> list[JobEvent]:
     ]
 
 
-def publish(event: JobEvent, endpoint: str = DEFAULT_PRODUCER_ENDPOINT) -> None:
-    payload = event.to_json_bytes()
-    http_request = request.Request(
-        endpoint,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+def build_kafka_producer() -> KafkaProducer:
+    return KafkaProducer(
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS,
+        value_serializer=lambda payload: json.dumps(payload).encode("utf-8"),
+        key_serializer=lambda value: value.encode("utf-8"),
     )
 
-    with request.urlopen(http_request) as response:
-        response_body = response.read().decode("utf-8")
-        logging.info("Produced event: %s", event.to_dict())
-        logging.info("Consumer response: %s", response_body)
+
+def publish(event: JobEvent, producer: KafkaProducer) -> None:
+    future = producer.send(KAFKA_TOPIC, key=event.jobId, value=event.to_dict())
+    metadata = future.get(timeout=10)
+    logging.info(
+        "Produced event: %s topic=%s partition=%s offset=%s",
+        event.to_dict(),
+        metadata.topic,
+        metadata.partition,
+        metadata.offset,
+    )
 
 
 def main() -> None:
-    for event in build_sample_events():
-        publish(event)
+    producer = build_kafka_producer()
+    try:
+        for event in build_sample_events():
+            publish(event, producer)
+    finally:
+        producer.flush()
+        producer.close()
 
 
 if __name__ == "__main__":
